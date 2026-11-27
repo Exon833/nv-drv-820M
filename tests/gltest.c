@@ -1,0 +1,183 @@
+/* Headless GLES 3.0 smoke test for one DRM render node (no X/Wayland needed).
+ *
+ *   gltest [/dev/dri/renderD129]
+ *
+ * 1. draw: renders a red triangle into an FBO and reads back the centre pixel.
+ * 2. tfb:  transform feedback across 2x Pause/Resume must capture ids 0..11
+ *          contiguously. This needs correct TFB offset save/restore queries.
+ * Exit status 0 only if every check passes.
+ */
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES3/gl3.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int fails;
+#define CHECK(c, ...) do { if (c) printf("PASS: " __VA_ARGS__); \
+	else { printf("FAIL: " __VA_ARGS__); fails++; } } while (0)
+
+static GLuint shader(GLenum type, const char *src)
+{
+	GLuint s = glCreateShader(type);
+	GLint ok;
+	char log[1024];
+
+	glShaderSource(s, 1, &src, NULL);
+	glCompileShader(s);
+	glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+	if (!ok) {
+		glGetShaderInfoLog(s, sizeof(log), NULL, log);
+		fprintf(stderr, "shader: %s\n", log);
+		exit(2);
+	}
+	return s;
+}
+
+static GLuint program(const char *vs, const char *fs, const char *tfb_varying)
+{
+	GLuint p = glCreateProgram();
+	GLint ok;
+
+	glAttachShader(p, shader(GL_VERTEX_SHADER, vs));
+	glAttachShader(p, shader(GL_FRAGMENT_SHADER, fs));
+	if (tfb_varying)
+		glTransformFeedbackVaryings(p, 1, &tfb_varying, GL_INTERLEAVED_ATTRIBS);
+	glLinkProgram(p);
+	glGetProgramiv(p, GL_LINK_STATUS, &ok);
+	if (!ok) {
+		fprintf(stderr, "link failed\n");
+		exit(2);
+	}
+	return p;
+}
+
+static const char *fs_red =
+	"#version 300 es\nprecision mediump float;\nout vec4 c;\n"
+	"void main() { c = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+
+static void test_draw(void)
+{
+	static const char *vs =
+		"#version 300 es\n"
+		"const vec2 p[3] = vec2[3](vec2(-1,-1), vec2(3,-1), vec2(-1,3));\n"
+		"void main() { gl_Position = vec4(p[gl_VertexID], 0.0, 1.0); }\n";
+	GLuint fbo, rb;
+	GLubyte px[4] = {0};
+
+	glGenRenderbuffers(1, &rb);
+	glBindRenderbuffer(GL_RENDERBUFFER, rb);
+	glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, 64, 64);
+	glGenFramebuffers(1, &fbo);
+	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+	glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);
+	glViewport(0, 0, 64, 64);
+	glClearColor(0, 0, 1, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glUseProgram(program(vs, fs_red, NULL));
+	glDrawArrays(GL_TRIANGLES, 0, 3);
+	glReadPixels(32, 32, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+	CHECK(px[0] == 255 && px[1] == 0 && px[2] == 0,
+	      "draw: centre pixel = %u,%u,%u (want 255,0,0)\n", px[0], px[1], px[2]);
+	/* keep the FBO bound: surfaceless contexts have no complete default fb */
+}
+
+static void test_tfb_pause_resume(void)
+{
+	static const char *vs =
+		"#version 300 es\nout float v;\n"
+		"void main() { v = float(gl_VertexID); gl_Position = vec4(0.0); gl_PointSize = 1.0; }\n";
+	enum { N = 16 };
+	float init[N], *out;
+	GLuint buf, tfo, q, written = 0;
+	int i, ok = 1;
+
+	for (i = 0; i < N; i++)
+		init[i] = -1.0f;
+	glUseProgram(program(vs, fs_red, "v"));
+	glGenBuffers(1, &buf);
+	glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, buf);
+	glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, sizeof(init), init, GL_STATIC_READ);
+	glGenTransformFeedbacks(1, &tfo);
+	glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, tfo);
+	glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buf);
+	glGenQueries(1, &q);
+
+	glEnable(GL_RASTERIZER_DISCARD);
+	glBeginQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, q);
+	/* Three segments: the 2nd save is the first one where a relative offset
+	 * query (bytes since last TFB_BUFFER_OFFSET write) differs from absolute.
+	 */
+	glBeginTransformFeedback(GL_POINTS);
+	glDrawArrays(GL_POINTS, 0, 4);          /* captures 0..3 */
+	for (i = 1; i < 3; i++) {
+		glPauseTransformFeedback();     /* driver saves the TFB offset */
+		glDrawArrays(GL_POINTS, 100, 2);/* not captured */
+		glResumeTransformFeedback();    /* driver restores the offset */
+		glDrawArrays(GL_POINTS, 4 * i, 4);
+	}
+	glEndTransformFeedback();
+	glEndQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
+	glDisable(GL_RASTERIZER_DISCARD);
+
+	glGetQueryObjectuiv(q, GL_QUERY_RESULT, &written);
+	CHECK(written == 12, "tfb: primitives written = %u (want 12)\n", written);
+
+	out = glMapBufferRange(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof(init), GL_MAP_READ_BIT);
+	if (!out) {
+		CHECK(0, "tfb: map failed\n");
+		return;
+	}
+	printf("      buffer:");
+	for (i = 0; i < N; i++) {
+		float want = i < 12 ? (float)i : -1.0f;
+		printf(" %g", out[i]);
+		ok &= out[i] == want;
+	}
+	printf("\n");
+	glUnmapBuffer(GL_TRANSFORM_FEEDBACK_BUFFER);
+	CHECK(ok, "tfb: 2x pause/resume captured 0..11 contiguously\n");
+}
+
+int main(int argc, char **argv)
+{
+	const char *node = argc > 1 ? argv[1] : "/dev/dri/renderD129";
+	static const EGLint ctx_attr[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE };
+	EGLDeviceEXT devs[16];
+	EGLDisplay dpy = EGL_NO_DISPLAY;
+	EGLContext ctx;
+	EGLint n = 0, i;
+	/* glvnd's libEGL doesn't export EXT entry points; resolve them at runtime */
+	PFNEGLQUERYDEVICESEXTPROC eglQueryDevicesEXT =
+		(void *)eglGetProcAddress("eglQueryDevicesEXT");
+	PFNEGLQUERYDEVICESTRINGEXTPROC eglQueryDeviceStringEXT =
+		(void *)eglGetProcAddress("eglQueryDeviceStringEXT");
+	PFNEGLGETPLATFORMDISPLAYEXTPROC eglGetPlatformDisplayEXT =
+		(void *)eglGetProcAddress("eglGetPlatformDisplayEXT");
+
+	if (!eglQueryDevicesEXT || !eglQueryDeviceStringEXT || !eglGetPlatformDisplayEXT)
+		return fprintf(stderr, "EGL device extensions missing\n"), 2;
+	if (!eglQueryDevicesEXT(16, devs, &n))
+		return fprintf(stderr, "eglQueryDevicesEXT failed\n"), 2;
+	for (i = 0; i < n; i++) {
+		const char *rn = eglQueryDeviceStringEXT(devs[i], EGL_DRM_RENDER_NODE_FILE_EXT);
+		if (rn && !strcmp(rn, node))
+			dpy = eglGetPlatformDisplayEXT(EGL_PLATFORM_DEVICE_EXT, devs[i], NULL);
+	}
+	if (dpy == EGL_NO_DISPLAY || !eglInitialize(dpy, NULL, NULL))
+		return fprintf(stderr, "no EGL device for %s\n", node), 2;
+	eglBindAPI(EGL_OPENGL_ES_API);
+	ctx = eglCreateContext(dpy, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, ctx_attr);
+	if (ctx == EGL_NO_CONTEXT || !eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx))
+		return fprintf(stderr, "context creation failed: 0x%x\n", eglGetError()), 2;
+
+	printf("renderer: %s | %s\n", glGetString(GL_RENDERER), glGetString(GL_VERSION));
+	test_draw();
+	test_tfb_pause_resume();
+	if (glGetError() != GL_NO_ERROR)
+		CHECK(0, "GL error raised\n");
+	printf("%s (%d failure%s)\n", fails ? "FAILED" : "OK", fails, fails == 1 ? "" : "s");
+	eglTerminate(dpy);
+	return fails ? 1 : 0;
+}

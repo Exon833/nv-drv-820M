@@ -1,0 +1,51 @@
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/devinit/gf100.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/devinit/gf100.c
+@@ -107,12 +107,15 @@
+ 	 * VBIOS multiple times may have detrimental effects.
+ 	 */
+ 	if (base->post) {
+-		u64 disable = nvkm_devinit_disable(base);
++		/* ->disable() removes fused-off engines and no longer
++		 * returns a mask, so test device->disp like nv50 does.
++		 */
++		nvkm_devinit_disable(base);
+ 		/* magic to detect whether or not x86 vbios code has
+ 		 * executed the devinit scripts to initialise the
+ 		 * board. only works if there's a display engine.
+ 		 */
+-		if (!(disable & (1ULL << NVKM_ENGINE_DISP))) {
++		if (device->disp) {
+ 			if (nvkm_rdvgac(device, 0, 0x00) ||
+ 			    nvkm_rdvgac(device, 0, 0x1a)) {
+ 				base->post = false;
+--- a/drivers/gpu/drm/nouveau/nouveau_drm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
+@@ -349,7 +349,12 @@
+ 		return;
+ 	}
+ 
+-	ret = nouveau_channel_new(&drm->client, true, runm, NvDmaFB, NvDmaTT, &drm->cechan);
++	/* Only Kepler+ RAMFC supports privileged channels; older hosts
++	 * reject priv with -EINVAL and we'd lose the copy engine.
++	 */
++	ret = nouveau_channel_new(&drm->client,
++				  device->info.family >= NV_DEVICE_INFO_V0_KEPLER,
++				  runm, NvDmaFB, NvDmaTT, &drm->cechan);
+ 	if (ret)
+ 		NV_ERROR(drm, "failed to create ce channel, %d\n", ret);
+ }
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/gr/gf117.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/gr/gf117.c
+@@ -156,7 +156,11 @@
+ 	.oneinit_sm_id = gf100_gr_oneinit_sm_id,
+ 	.init = gf100_gr_init,
+ 	.init_gpc_mmu = gf100_gr_init_gpc_mmu,
+-	.init_vsc_stream_master = gf100_gr_init_vsc_stream_master,
++	/* GF117 has a PPC (POLY moved out of the TPC, which faults at
++	 * TPC+0x05c), so absolute TFB offset queries are enabled the
++	 * Kepler way.
++	 */
++	.init_vsc_stream_master = gk104_gr_init_vsc_stream_master,
+ 	.init_zcull = gf117_gr_init_zcull,
+ 	.init_num_active_ltcs = gf100_gr_init_num_active_ltcs,
+ 	.init_fecs_exceptions = gf100_gr_init_fecs_exceptions,

@@ -1,0 +1,6 @@
+# kernel sources, downloads and build output are fetched/rebuilt by install.sh
+src/
+*.ko
+*.log
+tests/gltest
+firmware/
