@@ -73,7 +73,30 @@
  #include <subdev/bios.h>
  #include <subdev/bios/pll.h>
  #include <subdev/timer.h>
-@@ -477,5 +478,10 @@
+@@ -80,6 +81,10 @@
+ 		break;
+ 	case 0x132020:
+ 		sclk = nvkm_clk_read(&clk->base, nv_clk_src_mpllsrcref);
++		if (device->chipset == 0xd7) { /* fractional N, as on GK104 */
++			u16 fN = nvkm_rd32(device, pll + 0x10) >> 16;
++			return (sclk * N + (((u16)(fN + 4096) * sclk) >> 13)) / (M * P);
++		}
+ 		break;
+ 	case 0x137000:
+ 	case 0x137020:
+@@ -180,6 +185,11 @@
+ 	case nv_clk_src_mdiv:
+ 		return read_div(clk, 0, 0x137300, 0x137310);
+ 	case nv_clk_src_mem:
++		/* GF117 selects mclk the GK104 way: 0x1373f4[3:0] == 1 is refpll.
++		 * shortcut: mpll (mode 2, >1.2 GHz) still read the Fermi way; unused here.
++		 */
++		if (device->chipset == 0xd7 && (nvkm_rd32(device, 0x1373f4) & 0xf) == 1)
++			return nvkm_clk_read(&clk->base, nv_clk_src_mpllsrc);
+ 		if (nvkm_rd32(device, 0x1373f0) & 0x00000002)
+ 			return nvkm_clk_read(&clk->base, nv_clk_src_mpll);
+ 		return nvkm_clk_read(&clk->base, nv_clk_src_mdiv);
+@@ -477,5 +487,10 @@
  		return -ENOMEM;
  	*pclk = &clk->base;
  

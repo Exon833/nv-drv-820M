@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # Build and install the patched nouveau for a kernel (default: running one).
-#   ./install.sh [--with-nonfree] [7.3.6-arch1-1]   install / re-run after every kernel upgrade
-#   ./install.sh --uninstall [kver]                  back to stock nouveau + blacklist
+#   ./install.sh [--with-nonfree] [--reclock] [7.3.6-arch1-1]   install / re-run after kernel upgrades
+#   ./install.sh --uninstall [kver]                              back to stock nouveau + blacklist
+#
+# --reclock: run at the VBIOS maximum (624 MHz core, 900 MHz memory, 1.04 V)
+# instead of boot clocks (270/324 MHz). Opt-in: GF117 reclocking is validated
+# on one board only. The GPU still powers off (D3cold) when idle.
 #
 # --with-nonfree: also install the proprietary NVIDIA video-decode firmware
 # (MSVLD/MSPDEC/MSPPP, needed only for VA-API hardware video decoding). It is
@@ -14,10 +18,11 @@ FWDIR=/usr/lib/firmware/nouveau
 FW="nvd7_fuc084 nvd7_fuc085 nvd7_fuc086"
 NV=NVIDIA-Linux-x86_64-325.15
 NV_SHA256=01446fbd94f6eb3b2e1b3d3f2b06970bf470c3ee2cb1838b3d0c2416e6c74500  # = AUR nouveau-fw
+CONF=/etc/modprobe.d/nouveau-gf117.conf
 
 if [ "${1:-}" = --uninstall ]; then
 	KVER=${2:-$(uname -r)}
-	sudo rm -f "/usr/lib/modules/$KVER/updates/nouveau.ko"
+	sudo rm -f "/usr/lib/modules/$KVER/updates/nouveau.ko" "$CONF"
 	for f in $FW; do sudo rm -f "$FWDIR/$f"; done
 	sudo depmod "$KVER"
 	[ -f /etc/modprobe.d/blacklist-nouveau.conf.bak ] &&
@@ -26,13 +31,18 @@ if [ "${1:-}" = --uninstall ]; then
 	exit 0
 fi
 
-NONFREE=0
-if [ "${1:-}" = --with-nonfree ]; then
-	NONFREE=1; shift
-elif [ -t 0 ]; then
-	read -r -p "Also install proprietary NVIDIA video-decode firmware (hardware video decoding)? [y/N] " a
-	[[ $a = [yY]* ]] && NONFREE=1
-fi
+NONFREE=; RECLOCK=
+while [ $# -gt 0 ]; do
+	case $1 in
+	--with-nonfree) NONFREE=1 ;;
+	--reclock) RECLOCK=1 ;;
+	*) break ;;
+	esac
+	shift
+done
+ask() { [ -t 0 ] && read -r -p "$1 [y/N] " a && [[ $a = [yY]* ]]; }
+[ -n "$NONFREE" ] || { ask "Also install proprietary NVIDIA video-decode firmware (hardware video decoding)?" && NONFREE=1; } || NONFREE=0
+[ -n "$RECLOCK" ] || { ask "Run the GPU at full VBIOS clocks (624/900 MHz) instead of boot clocks?" && RECLOCK=1; } || RECLOCK=0
 
 if [ $NONFREE = 1 ]; then
 	DL=$HERE/src/dl-nvidia
@@ -71,6 +81,11 @@ make -C "$BUILD" M="$TREE" -j"$(nproc)" modules
 strip --strip-debug -o "$TREE/nouveau.stripped.ko" "$TREE/nouveau.ko"
 sudo install -D -m644 "$TREE/nouveau.stripped.ko" "/usr/lib/modules/$KVER/updates/nouveau.ko"
 sudo depmod "$KVER"
+if [ $RECLOCK = 1 ]; then
+	echo 'options nouveau config=NvAllowReclock=1,NvClkMode=15' | sudo tee "$CONF" > /dev/null
+else
+	sudo rm -f "$CONF"
+fi
 [ -f /etc/modprobe.d/blacklist-nouveau.conf ] &&
 	sudo mv /etc/modprobe.d/blacklist-nouveau.conf /etc/modprobe.d/blacklist-nouveau.conf.bak
 sudo mkinitcpio -P
