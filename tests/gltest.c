@@ -5,13 +5,14 @@
  * 1. draw: renders a red triangle into an FBO and reads back the centre pixel.
  * 2. tfb:  transform feedback across 2x Pause/Resume must capture ids 0..11
  *          contiguously. This needs correct TFB offset save/restore queries.
+ * 3. local: dynamically indexed arrays (local memory) in vertex + fragment shaders.
  * Exit status 0 only if every check passes.
  */
 #define _DEFAULT_SOURCE /* realpath */
 #include <limits.h>
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
-#include <GLES3/gl3.h>
+#include <GLES3/gl31.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -203,6 +204,80 @@ static void test_tfb_pause_resume(void)
 	CHECK(ok, "tfb: 2x pause/resume captured 0..11 contiguously\n");
 }
 
+/* Dynamically indexed arrays force local memory (l[] / TLS), as in Blender's widget shaders. */
+static void test_local_memory(void)
+{
+	static const char *vs_pts =
+		"#version 300 es\nuniform int k;\nflat out uint v;\n"
+		"void main() { float a[64]; for (int i = 0; i < 64; i++) a[i] = float((i * k + 3) % 256);\n"
+		"  v = uint(a[(gl_VertexID * 5) % 64]);\n"
+		"  gl_Position = vec4((float(gl_VertexID) + 0.5) / 32.0 - 1.0, 0.0, 0.0, 1.0);\n"
+		"  gl_PointSize = 1.0; }\n";
+	static const char *fs_v =
+		"#version 300 es\nprecision highp float;\nflat in uint v;\nout vec4 c;\n"
+		"void main() { c = vec4(float(v) / 255.0, 0.0, 0.0, 1.0); }\n";
+	static const char *fs_loc =
+		"#version 300 es\nprecision highp float;\nuniform int k;\nout vec4 c;\n"
+		"void main() { float a[64]; for (int i = 0; i < 64; i++) a[i] = float((i * k + 3) % 256);\n"
+		"  c = vec4(a[(int(gl_FragCoord.x) * 5) % 64] / 255.0, 0.0, 0.0, 1.0); }\n";
+	const struct { const char *name, *vs, *fs; GLenum mode; int count; } pass[] = {
+		{ "vertex", vs_pts, fs_v, GL_POINTS, 64 },
+		{ "fragment", vs_full, fs_loc, GL_TRIANGLES, 3 },
+	};
+	GLubyte px[64 * 4];
+	int p, x, bad;
+
+	glBindFramebuffer(GL_FRAMEBUFFER, target(64));
+	glViewport(0, 0, 64, 1);
+	for (p = 0; p < 2; p++) {
+		GLuint prog = program(pass[p].vs, pass[p].fs, NULL);
+
+		glUseProgram(prog);
+		glUniform1i(glGetUniformLocation(prog, "k"), 7);
+		glClearColor(0, 0, 0, 0);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glDrawArrays(pass[p].mode, 0, pass[p].count);
+		glReadPixels(0, 0, 64, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+		for (x = 0, bad = 0; x < 64; x++)
+			bad += px[x * 4] != (((x * 5) % 64) * 7 + 3) % 256;
+		CHECK(!bad, "local memory (%s shader): %d/64 wrong pixels\n", pass[p].name, bad);
+	}
+
+	/* compute uses its own launch path (and TLS setup) */
+	static const char *cs =
+		"#version 310 es\nlayout(local_size_x = 64) in;\nuniform int k;\n"
+		"layout(std430, binding = 0) buffer O { uint o[]; };\n"
+		"void main() { float a[64]; for (int i = 0; i < 64; i++) a[i] = float((i * k + 3) % 256);\n"
+		"  uint g = gl_GlobalInvocationID.x; o[g] = uint(a[(int(g) * 5) % 64]); }\n";
+	enum { N = 256 };
+	GLuint s = glCreateShader(GL_COMPUTE_SHADER), prog = glCreateProgram(), buf;
+	GLint ok;
+	const GLuint *o;
+
+	glShaderSource(s, 1, &cs, NULL);
+	glCompileShader(s);
+	glAttachShader(prog, s);
+	glLinkProgram(prog);
+	glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+	if (!ok) {
+		CHECK(0, "local memory (compute shader): link failed\n");
+		return;
+	}
+	glUseProgram(prog);
+	glUniform1i(glGetUniformLocation(prog, "k"), 7);
+	glGenBuffers(1, &buf);
+	glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf);
+	glBufferData(GL_SHADER_STORAGE_BUFFER, N * 4, NULL, GL_DYNAMIC_READ);
+	glDispatchCompute(N / 64, 1, 1);
+	glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+	o = glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, N * 4, GL_MAP_READ_BIT);
+	for (x = 0, bad = 0; o && x < N; x++)
+		bad += o[x] != (GLuint)((((x * 5) % 64) * 7 + 3) % 256);
+	if (o)
+		glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+	CHECK(o && !bad, "local memory (compute shader): %d/%d wrong values\n", o ? bad : N, N);
+}
+
 int main(int argc, char **argv)
 {
 	const char *arg = "/dev/dri/by-path/pci-0000:08:00.0-render";
@@ -249,6 +324,7 @@ int main(int argc, char **argv)
 	printf("renderer: %s | %s\n", glGetString(GL_RENDERER), glGetString(GL_VERSION));
 	test_draw();
 	test_tfb_pause_resume();
+	test_local_memory();
 	if (do_bench)
 		bench();
 	if (glGetError() != GL_NO_ERROR)

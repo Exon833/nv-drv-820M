@@ -4,3 +4,4 @@ src/
 *.log
 tests/gltest
 firmware/
+tests/indirecttest

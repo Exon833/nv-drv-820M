@@ -69,6 +69,23 @@ Clocks never go beyond the VBIOS-defined levels; there is no overclocking suppor
 Known harmless log line with `--reclock`: `MMIO write of ffffffff FAULT at 10ecc0` (a GK104-only
 register written by the GK104 RAM init). Validated on one board (this Dell); that's why it is opt-in.
 
+## Known issue: Blender 5.x on the GF117 (Mesa nvc0 bug, not fixed)
+
+`DRI_PRIME=1 blender --gpu-backend opengl` starts and runs on NVD7 (GL 4.3 core), but the
+viewport's Workbench draw and parts of the UI are missing, and a run can crash with
+`kernel rejected pushbuf: No such device` after `gr: … MP trap … [OOR_ADDR]`. Narrowed down
+with an apitrace of Blender's startup (sync-accurate bisection + Mesa shader overrides):
+
+- the faulting GPU work is Blender's first `glDrawElementsIndirect` (Workbench prepass);
+- it's the vertex shader: **any** SSBO read in it faults in Blender's state (bindings 0, 10, 11,
+  even at index 0), while a UBO read works, so the per-stage SSBO address info is wrong;
+- not reclocking (same at 162/405 MHz), not local memory, not the indirect/`gl_BaseInstance`
+  path, not binding numbers, load widths or UBO bindings: `tests/indirecttest.c` and
+  `tests/gltest.c` reproduce each of those in isolation and all pass.
+
+Next step: a debug build of Mesa to dump the compiled shader and the driver constbuf at that
+draw. The Intel GPU runs Blender correctly (plain `blender`).
+
 ## Not supported
 
 - **Vulkan:** Mesa NVK (26.3.1, tested) does not enumerate GF117, even with
