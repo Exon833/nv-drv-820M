@@ -1,3 +1,13 @@
+--- a/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/subdev/pmu.h
+@@ -42,6 +42,7 @@
+ 
+ int gt215_pmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_pmu **);
+ int gf100_pmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_pmu **);
++int gf117_pmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_pmu **);
+ int gf119_pmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_pmu **);
+ int gk104_pmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_pmu **);
+ int gk110_pmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_pmu **);
 --- a/drivers/gpu/drm/nouveau/nouveau_drm.c
 +++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
 @@ -349,7 +349,12 @@
@@ -14,6 +24,16 @@
  	if (ret)
  		NV_ERROR(drm, "failed to create ce channel, %d\n", ret);
  }
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/device/base.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/device/base.c
+@@ -1548,6 +1548,7 @@
+ 	.mmu      = { 0x00000001, gf100_mmu_new },
+ 	.mxm      = { 0x00000001, nv50_mxm_new },
+ 	.pci      = { 0x00000001, gf106_pci_new },
++	.pmu      = { 0x00000001, gf117_pmu_new },
+ 	.privring = { 0x00000001, gf117_privring_new },
+ 	.therm    = { 0x00000001, gf119_therm_new },
+ 	.timer    = { 0x00000001, nv41_timer_new },
 --- a/drivers/gpu/drm/nouveau/nvkm/engine/gr/gf117.c
 +++ b/drivers/gpu/drm/nouveau/nvkm/engine/gr/gf117.c
 @@ -156,7 +156,11 @@
@@ -85,6 +105,50 @@
  			if (nvkm_rdvgac(device, 0, 0x00) ||
  			    nvkm_rdvgac(device, 0, 0x1a)) {
  				base->post = false;
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/fb/ramgf100.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/fb/ramgf100.c
+@@ -668,5 +668,14 @@
+ int
+ gf100_ram_new(struct nvkm_fb *fb, struct nvkm_ram **pram)
+ {
++	struct nvkm_device *device = fb->subdev.device;
++
++	/* GF117's VBIOS has Kepler memory tables (rammap 0x11, timing 0x20)
++	 * and its FBPA timing regs match them in the GK104 layout, so use
++	 * the GK104 DDR3 reclocking code; opt-in like Fermi core reclocking.
++	 */
++	if (device->chipset == 0xd7 && device->pmu /* memx */ &&
++	    nvkm_boolopt(device->cfgopt, "NvAllowReclock", false))
++		return gk104_ram_new(fb, pram);
+ 	return gf100_ram_new_(&gf100_ram, fb, pram);
+ }
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gf119.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gf119.c
+@@ -24,6 +24,8 @@
+ #include "priv.h"
+ #include "fuc/gf119.fuc4.h"
+ 
++#include <core/option.h>
++
+ static const struct nvkm_pmu_func
+ gf119_pmu = {
+ 	.flcn = &gt215_pmu_flcn,
+@@ -52,3 +54,15 @@
+ {
+ 	return nvkm_pmu_new_(gf119_pmu_fwif, device, type, inst, ppmu);
+ }
++
++/* GF117 has the same PMU falcon (core rev 4) but was never wired up.
++ * Memory reclocking needs it (memx); opt-in together with reclocking.
++ */
++int
++gf117_pmu_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,
++	      struct nvkm_pmu **ppmu)
++{
++	if (!nvkm_boolopt(device->cfgopt, "NvAllowReclock", false))
++		return -ENODEV;
++	return gf119_pmu_new(device, type, inst, ppmu);
++}
 --- a/drivers/gpu/drm/nouveau/nvkm/subdev/therm/gf119.c
 +++ b/drivers/gpu/drm/nouveau/nvkm/subdev/therm/gf119.c
 @@ -133,6 +133,19 @@
@@ -116,3 +180,116 @@
  	.fan_sense = gt215_therm_fan_sense,
  	.program_alarms = nvkm_therm_program_alarms_polling,
  };
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/volt/gf117.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/volt/gf117.c
+@@ -23,7 +23,67 @@
+  */
+ #include "priv.h"
+ 
++#include <subdev/bios.h>
++#include <subdev/bios/volt.h>
+ #include <subdev/fuse.h>
++#include <subdev/gpio.h>
++
++#define gf117_volt(p) container_of((p), struct gf117_volt, base)
++struct gf117_volt {
++	struct nvkm_volt base;
++	struct nvbios_volt bios;
++	u8 line; /* DCB VID_PWM gpio */
++};
++
++/* The VID_PWM pin is muxed (0xd610 + line * 4, special mode 0x40) to one
++ * of the GF119-style PWM generators the VBIOS programs at POST; GK104's
++ * PTHERM PWM_VID unit does not exist here (writes are dropped).  Returns
++ * the generator's period register, or 0 if the pin isn't on one yet.
++ */
++static u32
++gf117_volt_pwm_reg(struct nvkm_volt *base)
++{
++	struct nvkm_device *device = base->subdev.device;
++	u32 mux = nvkm_rd32(device, 0x00d610 + gf117_volt(base)->line * 4);
++
++	if ((mux & 0xc0) != 0x40)
++		return 0;
++	switch (mux & 0x1f) {
++	case 0x1c: return 0x00e114;
++	case 0x19: return 0x00e11c;
++	default:   return 0;
++	}
++}
++
++static int
++gf117_volt_pwm_get(struct nvkm_volt *base)
++{
++	struct nvbios_volt *bios = &gf117_volt(base)->bios;
++	struct nvkm_device *device = base->subdev.device;
++	u32 pwm = gf117_volt_pwm_reg(base), div, duty;
++
++	if (!pwm || !(div = nvkm_rd32(device, pwm)))
++		return -ENODEV;
++	duty = nvkm_rd32(device, pwm + 4) & 0x7fffffff;
++	return bios->base + bios->pwm_range * min(duty, div) / div;
++}
++
++static int
++gf117_volt_pwm_set(struct nvkm_volt *base, u32 uv)
++{
++	struct nvbios_volt *bios = &gf117_volt(base)->bios;
++	struct nvkm_device *device = base->subdev.device;
++	u32 pwm = gf117_volt_pwm_reg(base), div, duty;
++
++	/* keep the VBIOS-programmed period; only the duty cycle changes */
++	if (!pwm || !(div = nvkm_rd32(device, pwm)))
++		return -ENODEV;
++	/* never leave the range the VBIOS describes for this regulator */
++	uv = clamp(uv, bios->base, bios->base + bios->pwm_range);
++	duty = DIV_ROUND_UP((uv - bios->base) * div, bios->pwm_range);
++	nvkm_wr32(device, pwm + 4, 0x80000000 | duty);
++	return 0;
++}
+ 
+ static int
+ gf117_volt_speedo_read(struct nvkm_volt *volt)
+@@ -43,19 +103,33 @@
+ 	.vid_get = nvkm_voltgpio_get,
+ 	.vid_set = nvkm_voltgpio_set,
+ 	.speedo_read = gf117_volt_speedo_read,
++}, gf117_volt_pwm = {
++	.oneinit = gf100_volt_oneinit,
++	.volt_get = gf117_volt_pwm_get,
++	.volt_set = gf117_volt_pwm_set,
++	.speedo_read = gf117_volt_speedo_read,
+ };
+ 
+ int
+ gf117_volt_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,
+ 	       struct nvkm_volt **pvolt)
+ {
+-	struct nvkm_volt *volt;
+-	int ret;
+-
+-	ret = nvkm_volt_new_(&gf117_volt, device, type, inst, &volt);
+-	*pvolt = volt;
+-	if (ret)
+-		return ret;
+-
+-	return nvkm_voltgpio_init(volt);
++	struct dcb_gpio_func gpio;
++	struct gf117_volt *volt;
++	u8 ver, hdr, cnt, len;
++	bool pwm;
++
++	if (!(volt = kzalloc_obj(*volt)))
++		return -ENOMEM;
++	*pvolt = &volt->base;
++
++	pwm = nvbios_volt_parse(device->bios, &ver, &hdr, &cnt, &len, &volt->bios) &&
++	      volt->bios.type == NVBIOS_VOLT_PWM && volt->bios.pwm_range &&
++	      !nvkm_gpio_find(device->gpio, 0, DCB_GPIO_VID_PWM, 0xff, &gpio);
++	if (pwm)
++		volt->line = gpio.line;
++
++	nvkm_volt_ctor(pwm ? &gf117_volt_pwm : &gf117_volt, device, type, inst, &volt->base);
++	nvkm_debug(&volt->base.subdev, "Using %s mode\n", pwm ? "PWM" : "GPIO");
++	return pwm ? 0 : nvkm_voltgpio_init(&volt->base);
+ }
