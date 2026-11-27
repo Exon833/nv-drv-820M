@@ -1,18 +1,21 @@
 /* Headless GLES 3.0 smoke test for one DRM render node (no X/Wayland needed).
  *
- *   gltest [/dev/dri/renderD129]
+ *   gltest [render node, default: the GF117's by-path node] [--bench]
  *
  * 1. draw: renders a red triangle into an FBO and reads back the centre pixel.
  * 2. tfb:  transform feedback across 2x Pause/Resume must capture ids 0..11
  *          contiguously. This needs correct TFB offset save/restore queries.
  * Exit status 0 only if every check passes.
  */
+#define _DEFAULT_SOURCE /* realpath */
+#include <limits.h>
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static int fails;
 #define CHECK(c, ...) do { if (c) printf("PASS: " __VA_ARGS__); \
@@ -57,12 +60,72 @@ static const char *fs_red =
 	"#version 300 es\nprecision mediump float;\nout vec4 c;\n"
 	"void main() { c = vec4(1.0, 0.0, 0.0, 1.0); }\n";
 
+/* one triangle covering the whole viewport */
+static const char *vs_full =
+	"#version 300 es\n"
+	"const vec2 p[3] = vec2[3](vec2(-1,-1), vec2(3,-1), vec2(-1,3));\n"
+	"void main() { gl_Position = vec4(p[gl_VertexID], 0.0, 1.0); }\n";
+
+static double now(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec + t.tv_nsec * 1e-9;
+}
+
+static GLuint target(int size)
+{
+	GLuint tex, fbo;
+
+	glGenTextures(1, &tex);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, size, size);
+	glGenFramebuffers(1, &fbo);
+	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+	return fbo;
+}
+
+/* --bench: ALU-bound fill (scales with core clock) and blit bandwidth (memory clock) */
+static void bench(void)
+{
+	static const char *fs =
+		"#version 300 es\nprecision highp float;\nout vec4 c;\n"
+		"void main() { vec2 p = gl_FragCoord.xy * 0.001; float a = 0.0;\n"
+		"  for (int i = 0; i < 64; i++) a = fract(a * 1.7 + sin(p.x * float(i)) * cos(p.y));\n"
+		"  c = vec4(a); }\n";
+	enum { S = 2048, DRAWS = 10, BLITS = 40 };
+	GLuint src = target(S), dst = target(S);
+	double t;
+	int i;
+
+	glBindFramebuffer(GL_FRAMEBUFFER, src);
+	glViewport(0, 0, S, S);
+	glUseProgram(program(vs_full, fs, NULL));
+	glDrawArrays(GL_TRIANGLES, 0, 3);       /* warm-up: shader compile, clocks up */
+	glFinish();
+	t = now();
+	for (i = 0; i < DRAWS; i++)
+		glDrawArrays(GL_TRIANGLES, 0, 3);
+	glFinish();
+	printf("bench: alu  %7.1f Mpix/s\n", DRAWS * (double)S * S / (now() - t) / 1e6);
+
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, src);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dst);
+	glBlitFramebuffer(0, 0, S, S, 0, 0, S, S, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+	glFinish();
+	t = now();
+	for (i = 0; i < BLITS; i++)
+		glBlitFramebuffer(0, 0, S, S, 0, 0, S, S, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+	glFinish();
+	/* each blit reads and writes S*S*4 bytes */
+	printf("bench: blit %7.2f GB/s\n", BLITS * 2.0 * S * S * 4 / (now() - t) / 1e9);
+}
+
 static void test_draw(void)
 {
-	static const char *vs =
-		"#version 300 es\n"
-		"const vec2 p[3] = vec2[3](vec2(-1,-1), vec2(3,-1), vec2(-1,3));\n"
-		"void main() { gl_Position = vec4(p[gl_VertexID], 0.0, 1.0); }\n";
+	const char *vs = vs_full;
 	GLuint fbo, rb;
 	GLubyte px[4] = {0};
 
@@ -142,7 +205,9 @@ static void test_tfb_pause_resume(void)
 
 int main(int argc, char **argv)
 {
-	const char *node = argc > 1 ? argv[1] : "/dev/dri/renderD129";
+	const char *arg = "/dev/dri/by-path/pci-0000:08:00.0-render";
+	char node[PATH_MAX];
+	int do_bench = 0;
 	static const EGLint ctx_attr[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE };
 	EGLDeviceEXT devs[16];
 	EGLDisplay dpy = EGL_NO_DISPLAY;
@@ -156,6 +221,15 @@ int main(int argc, char **argv)
 	PFNEGLGETPLATFORMDISPLAYEXTPROC eglGetPlatformDisplayEXT =
 		(void *)eglGetProcAddress("eglGetPlatformDisplayEXT");
 
+	for (i = 1; i < argc; i++) {
+		if (!strcmp(argv[i], "--bench"))
+			do_bench = 1;
+		else
+			arg = argv[i];
+	}
+	/* EGL reports canonical /dev/dri/renderD* paths; accept by-path links too */
+	if (!realpath(arg, node))
+		return fprintf(stderr, "%s: no such device\n", arg), 2;
 	if (!eglQueryDevicesEXT || !eglQueryDeviceStringEXT || !eglGetPlatformDisplayEXT)
 		return fprintf(stderr, "EGL device extensions missing\n"), 2;
 	if (!eglQueryDevicesEXT(16, devs, &n))
@@ -175,6 +249,8 @@ int main(int argc, char **argv)
 	printf("renderer: %s | %s\n", glGetString(GL_RENDERER), glGetString(GL_VERSION));
 	test_draw();
 	test_tfb_pause_resume();
+	if (do_bench)
+		bench();
 	if (glGetError() != GL_NO_ERROR)
 		CHECK(0, "GL error raised\n");
 	printf("%s (%d failure%s)\n", fails ? "FAILED" : "OK", fails, fails == 1 ? "" : "s");

@@ -49,3 +49,39 @@
  	.init_zcull = gf117_gr_init_zcull,
  	.init_num_active_ltcs = gf100_gr_init_num_active_ltcs,
  	.init_fecs_exceptions = gf100_gr_init_fecs_exceptions,
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gf100.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gf100.c
+@@ -25,6 +25,7 @@
+ #include "priv.h"
+ #include "pll.h"
+ 
++#include <core/option.h>
+ #include <subdev/bios.h>
+ #include <subdev/bios/pll.h>
+ #include <subdev/timer.h>
+@@ -477,5 +478,10 @@
+ 		return -ENOMEM;
+ 	*pclk = &clk->base;
+ 
+-	return nvkm_clk_ctor(&gf100_clk, device, type, inst, false, &clk->base);
++	/* Fermi reclocking is not validated across boards: opt-in only,
++	 * nouveau.config=NvAllowReclock=1 (add NvMemExec=0 for core-only).
++	 */
++	return nvkm_clk_ctor(&gf100_clk, device, type, inst,
++			     nvkm_boolopt(device->cfgopt, "NvAllowReclock", false),
++			     &clk->base);
+ }
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/bios/vmap.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/bios/vmap.c
+@@ -68,7 +68,10 @@
+ 	case 0x20:
+ 		info->max0 = nvbios_rd08(bios, vmap + 0x7);
+ 		info->max1 = nvbios_rd08(bios, vmap + 0x8);
+-		if (*len >= 0xc)
++		/* max2 lives in the header: check the header length, not the
++		 * entry length, or short headers read entry 0 as an id.
++		 */
++		if (*hdr > 0xc)
+ 			info->max2 = nvbios_rd08(bios, vmap + 0xc);
+ 		else
+ 			info->max2 = 0xff;
