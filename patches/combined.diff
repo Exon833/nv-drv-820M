@@ -122,6 +122,22 @@
 +		return gk104_ram_new(fb, pram);
  	return gf100_ram_new_(&gf100_ram, fb, pram);
  }
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/fb/ramgk104.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/fb/ramgk104.c
+@@ -1585,6 +1585,13 @@
+ 		return ret;
+ 	}
+ 
++	/* Fermi-format (v0x40) PLL tables (GF117) list refpll output targets
++	 * where v0x50 lists its input; an "input" outside the PLL's own input
++	 * range can't be one.  refpll runs off the crystal (0x137320 = 0).
++	 */
++	if (ram->fuc.refpll.refclk > ram->fuc.refpll.vco1.max_inputfreq)
++		ram->fuc.refpll.refclk = device->crystal;
++
+ 	ret = nvbios_pll_parse(bios, 0x04, &ram->fuc.mempll);
+ 	if (ret) {
+ 		nvkm_error(subdev, "mclk pll data not found\n");
 --- a/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gf119.c
 +++ b/drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gf119.c
 @@ -24,6 +24,8 @@
