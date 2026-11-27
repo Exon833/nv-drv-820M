@@ -16,9 +16,26 @@ back with re-POST, `rmmod`/`insmod` clean, no oops/WARN.
 
 ## Layout
 
-- `install.sh` — build + install for a kernel (`./install.sh [kver]`, `--uninstall`). Re-run after **every** kernel upgrade, otherwise the stock (crashing) module comes back.
+- `install.sh` — build + install for a kernel (`./install.sh [--with-nonfree] [kver]`, `--uninstall`). Re-run after **every** kernel upgrade, otherwise the stock (crashing) module comes back.
 - `tests/gltest.c` — headless EGL/GLES test (`gcc -o tests/gltest tests/gltest.c -lEGL -lGLESv2`, then `tests/gltest /dev/dri/by-path/pci-0000:08:00.0-render`).
+- `tests/videotest.sh` — VA-API decode test (needs `ffmpeg`, the non-free firmware): H.264 must be bit-exact vs software, MPEG-2 ≥ 45 dB PSNR.
 - `tools/nvpeek.py` — read-only BAR0 register peek (`sudo python3 -I tools/nvpeek.py 0 2240c`).
+- `tools/extract_vp5_fw.py` — extracts the 3 GF117 video firmware blobs from NVIDIA's `nv-kernel.o`, hash-checked.
+
+## Optional non-free part: hardware video decoding
+
+The only proprietary piece this GPU needs is the microcode for its video engines
+(MSVLD/MSPDEC/MSPPP). `./install.sh --with-nonfree` (or answering `y` at the prompt):
+
+1. downloads `NVIDIA-Linux-x86_64-325.15.run` from NVIDIA and checks its SHA-256 (same pin as AUR `nouveau-fw`);
+2. unpacks only `kernel/nv-kernel.o` from the xz payload — NVIDIA's installer is never executed;
+3. extracts `nvd7_fuc084/085/086`, rejecting anything not matching pinned hashes;
+4. installs just those 3 files to `/usr/lib/firmware/nouveau/`. NVIDIA's PGRAPH firmware is deliberately
+   **not** installed, so GR keeps using nouveau's open microcode.
+
+Result (VA-API via Mesa): MPEG-2, VC-1, H.264 (CBP/Main/High). Tested: H.264 High bit-exact over
+90 frames, MPEG-2 50.4 dB; without the firmware the same test fails (`msvld: unable to load firmware data`).
+The firmware is never committed here (`firmware/` is git-ignored).
 
 Using the GPU: it renders only (no outputs). Run apps with `DRI_PRIME=1 <app>`.
 If a boot ever goes wrong: add `module_blacklist=nouveau` to the kernel command line.
@@ -28,7 +45,6 @@ If a boot ever goes wrong: add `module_blacklist=nouveau` to the kernel command 
 - Reclocking: GPU runs at 270/324 MHz (core/mem) vs 625/900 MHz max. nouveau sets
   `allow_reclock = false` for all Fermi; enabling needs risky on-hardware work (DDR3 path).
 - Vulkan: NVK does not support Fermi.
-- Video decode (VP5): needs firmware extracted from NVIDIA's proprietary driver — excluded.
 - Untested: S3 suspend/resume, PRIME in a real desktop session (machine is TTY-only).
 - Upstream: patches are not sent; they need your `Signed-off-by` and a split into 3 commits
   for `nouveau@lists.freedesktop.org` / `dri-devel@lists.freedesktop.org`.
