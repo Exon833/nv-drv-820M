@@ -1,29 +1,25 @@
 #!/usr/bin/env bash
 # Build and install the patched nouveau for a kernel (default: running one).
-#   ./install.sh [--with-nonfree] [--reclock] [7.3.6-arch1-1]   install / re-run after kernel upgrades
-#   ./install.sh --uninstall [kver]                              back to stock nouveau + blacklist
+#   ./install.sh [--reclock] [7.3.6-arch1-1]   install / re-run after kernel upgrades
+#   ./install.sh --uninstall [kver]            back to stock nouveau + blacklist
 #
 # --reclock: run at the VBIOS maximum (624 MHz core, 900 MHz memory, 1.04 V)
 # instead of boot clocks (270/324 MHz). Opt-in: GF117 reclocking is validated
 # on one board only. The GPU still powers off (D3cold) when idle.
 #
-# --with-nonfree: also install the proprietary NVIDIA video-decode firmware
-# (MSVLD/MSPDEC/MSPPP, needed only for VA-API hardware video decoding). It is
-# extracted from NVIDIA's 325.15 driver, downloaded from NVIDIA at install time,
-# and never stored in this repository. Without it, everything else still works.
+# Hardware video decoding uses the Intel iGPU's open-source VA-API driver
+# (libva-intel-driver, MIT, no firmware), not the GF117's VP5 engines, whose
+# firmware only exists as an NVIDIA blob. Any such blob installed by an older
+# version of this script is removed.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-FWDIR=/usr/lib/firmware/nouveau
-FW="nvd7_fuc084 nvd7_fuc085 nvd7_fuc086"
-NV=NVIDIA-Linux-x86_64-325.15
-NV_SHA256=01446fbd94f6eb3b2e1b3d3f2b06970bf470c3ee2cb1838b3d0c2416e6c74500  # = AUR nouveau-fw
+OLDFW="nvd7_fuc084 nvd7_fuc085 nvd7_fuc086"  # NVIDIA video firmware from earlier versions
 CONF=/etc/modprobe.d/nouveau-gf117.conf
 
 if [ "${1:-}" = --uninstall ]; then
 	KVER=${2:-$(uname -r)}
 	sudo rm -f "/usr/lib/modules/$KVER/updates/nouveau.ko" "$CONF"
-	for f in $FW; do sudo rm -f "$FWDIR/$f"; done
 	sudo depmod "$KVER"
 	[ -f /etc/modprobe.d/blacklist-nouveau.conf.bak ] &&
 		sudo mv /etc/modprobe.d/blacklist-nouveau.conf.bak /etc/modprobe.d/blacklist-nouveau.conf
@@ -31,32 +27,16 @@ if [ "${1:-}" = --uninstall ]; then
 	exit 0
 fi
 
-NONFREE=; RECLOCK=
+RECLOCK=
 while [ $# -gt 0 ]; do
 	case $1 in
-	--with-nonfree) NONFREE=1 ;;
 	--reclock) RECLOCK=1 ;;
 	*) break ;;
 	esac
 	shift
 done
 ask() { [ -t 0 ] && read -r -p "$1 [y/N] " a && [[ $a = [yY]* ]]; }
-[ -n "$NONFREE" ] || { ask "Also install proprietary NVIDIA video-decode firmware (hardware video decoding)?" && NONFREE=1; } || NONFREE=0
 [ -n "$RECLOCK" ] || { ask "Run the GPU at full VBIOS clocks (624/900 MHz) instead of boot clocks?" && RECLOCK=1; } || RECLOCK=0
-
-if [ $NONFREE = 1 ]; then
-	DL=$HERE/src/dl-nvidia
-	mkdir -p "$DL"
-	[ -f "$DL/$NV.run" ] ||
-		curl -fL -o "$DL/$NV.run" "https://us.download.nvidia.com/XFree86/Linux-x86_64/325.15/$NV.run"
-	echo "$NV_SHA256  $DL/$NV.run" | sha256sum -c -
-	# unpack the makeself xz payload directly instead of executing NVIDIA's installer
-	mkdir -p "$DL/x"
-	tail -n +"$(sed -n 's/^skip=\([0-9]*\)$/\1/p' "$DL/$NV.run" | head -1)" "$DL/$NV.run" |
-		xz -d | tar -x -C "$DL/x" ./kernel/nv-kernel.o
-	python3 -I "$HERE/tools/extract_vp5_fw.py" "$DL/x/kernel/nv-kernel.o" "$HERE/firmware/nouveau"
-	for f in $FW; do sudo install -D -m644 "$HERE/firmware/nouveau/$f" "$FWDIR/$f"; done
-fi
 
 KVER=${1:-$(uname -r)}
 UPVER=${KVER%%-*}                 # 7.3.6-arch1-1 -> 7.3.6
@@ -86,6 +66,8 @@ if [ $RECLOCK = 1 ]; then
 else
 	sudo rm -f "$CONF"
 fi
+sudo pacman -S --needed --noconfirm libva-intel-driver   # open hardware video decode (Intel iGPU)
+for f in $OLDFW; do sudo rm -f "/usr/lib/firmware/nouveau/$f"; done
 [ -f /etc/modprobe.d/blacklist-nouveau.conf ] &&
 	sudo mv /etc/modprobe.d/blacklist-nouveau.conf /etc/modprobe.d/blacklist-nouveau.conf.bak
 sudo mkinitcpio -P

@@ -1,8 +1,9 @@
 # nouveau fixes for GeForce 820M (GF117M, Fermi, Dell Inspiron 3543)
 
 Open-source stack: patched `nouveau.ko` + Mesa `nvc0` (GL 4.3 / GLES 3.1, VA-API).
-GR/PMU microcode is nouveau's own; the only optional proprietary part is video-decode
-firmware (see below). Optional reclocking to the VBIOS maximum (624/900 MHz) is included.
+No proprietary blobs: GR/PMU/CE microcode is nouveau's own, and hardware video decoding is done
+by the Intel iGPU's open driver (see below). Optional reclocking to the VBIOS maximum (624/900 MHz)
+is included.
 
 ## Bugs found and fixed (`patches/combined.diff`, against Linux 7.3.6)
 
@@ -24,7 +25,7 @@ firmware (see below). Optional reclocking to the VBIOS maximum (624/900 MHz) is 
 | Test | What it proves | Result |
 |------|----------------|--------|
 | `tests/gltest.c` (`gcc -o tests/gltest tests/gltest.c -lEGL -lGLESv2`) | GR draws correctly; TFB 2× pause/resume; `--bench` = ALU fill + blit bandwidth | pass; 32.2 Mpix/s, 4.81 GB/s at boot clocks |
-| `tests/videotest.sh` | VA-API H.264 bit-exact vs software, MPEG-2 ≥ 45 dB | pass (50.4 dB); fails without firmware, as it should |
+| `tests/videotest.sh` | VA-API (Intel iGPU, i965) H.264 bit-exact vs software, MPEG-2 ≥ 45 dB | pass (72.7 dB) |
 | `tests/primetest.sh` | Wayland compositor on Intel; `DRI_PRIME=1` client renders on NVD7 and its frames reach the screen | pass |
 | `tests/suspendtest.sh` | S3 with dGPU in D3cold and with dGPU awake; GL + video after resume, clean log | pass (also at full clocks) |
 | `tests/reclocktest.sh` | with `--reclock`: 624/900 MHz active, voltage raised (duty ≥ 11/20), GL correct, ≥ 2× boot throughput | pass: 74.4 Mpix/s, 12.98 GB/s; fails at defaults, as it should |
@@ -35,26 +36,25 @@ correctness+bench runs over 10 min at full clocks, 0 failures, peak 63 °C (limi
 
 ## Layout
 
-- `install.sh` — `./install.sh [--with-nonfree] [--reclock] [kver]`, `--uninstall [kver]`. Re-run after **every** kernel upgrade, otherwise the stock (crashing) module comes back.
+- `install.sh` — `./install.sh [--reclock] [kver]`, `--uninstall [kver]`. Re-run after **every** kernel upgrade, otherwise the stock (crashing) module comes back.
 - `tools/mkpatch.sh` — regenerates `patches/combined.diff` from the patched tree in `src/`.
 - `tools/nvpeek.py` — read-only BAR0 register peek (`sudo python3 -I tools/nvpeek.py 0 2240c`).
-- `tools/extract_vp5_fw.py` — extracts the 3 GF117 video firmware blobs from NVIDIA's `nv-kernel.o`, hash-checked.
 
 Using the GPU: it renders only (no outputs). Run apps with `DRI_PRIME=1 <app>`.
 If a boot ever goes wrong: add `module_blacklist=nouveau` to the kernel command line.
 
-## Optional non-free part: hardware video decoding
+## Hardware video decoding: Intel iGPU, fully open
 
-The only proprietary piece this GPU needs is the microcode for its video engines
-(MSVLD/MSPDEC/MSPPP). `./install.sh --with-nonfree` (or answering `y` at the prompt):
+The GF117's own video engines (VP5: MSVLD/MSPDEC/MSPPP) only run NVIDIA's proprietary
+firmware. No open replacement exists, and the hardware it drives is undocumented (envytools
+covers VP3/VP4 host interfaces only, mostly "todo"; VP5 not at all). So video goes to the
+Intel HD 5500, which drives the display anyway: `install.sh` installs `libva-intel-driver`
+(i965, MIT, shader sources included, no firmware on Broadwell) and removes any NVIDIA video
+firmware an earlier version of this script installed.
 
-1. downloads `NVIDIA-Linux-x86_64-325.15.run` from NVIDIA and checks its SHA-256 (same pin as AUR `nouveau-fw`);
-2. unpacks only `kernel/nv-kernel.o` from the xz payload — NVIDIA's installer is never executed;
-3. extracts `nvd7_fuc084/085/086`, rejecting anything not matching pinned hashes;
-4. installs just those 3 files to `/usr/lib/firmware/nouveau/`. NVIDIA's PGRAPH firmware is deliberately
-   **not** installed, so GR keeps using nouveau's open microcode.
-
-Result (VA-API via Mesa): MPEG-2, VC-1, H.264 (CBP/Main/High). The firmware is never committed here.
+Result (VA-API on `/dev/dri/renderD128`, players pick it by default): MPEG-2, VC-1, H.264
+(up to High, MVC, Stereo High), VP8, JPEG, plus H.264/MPEG-2 *encoding*. Tested: H.264
+bit-exact, MPEG-2 72.7 dB (NVIDIA path: 50.4 dB).
 
 ## Reclocking (opt-in: `./install.sh --reclock`)
 

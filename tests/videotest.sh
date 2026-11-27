@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # VA-API hardware decode test: hardware output must match ffmpeg's software decoder.
-#   tests/videotest.sh [/dev/dri/renderD129]
+#   tests/videotest.sh [render node; default: Intel iGPU (open i965 driver)]
 # H.264 decoding is bit-exact by spec -> raw output must match byte for byte.
 # MPEG-2 IDCT is not bit-exact -> require PSNR >= 45 dB vs software decode.
 # hwdownload only accepts hardware frames, so a silent fallback to software fails the test.
 set -uo pipefail
-NODE=${1:-/dev/dri/by-path/pci-0000:08:00.0-render}
+NODE=${1:-/dev/dri/by-path/pci-0000:00:02.0-render}   # Intel iGPU: the open decode path
 T=$(mktemp -d); trap 'rm -r "$T"' EXIT
 FF="ffmpeg -hide_banner -loglevel error -y"
 HW="-hwaccel vaapi -hwaccel_device $NODE -hwaccel_output_format vaapi"
